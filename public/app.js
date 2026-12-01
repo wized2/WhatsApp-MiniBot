@@ -1,9 +1,34 @@
 const $ = (id) => document.getElementById(id);
 
+const PHASE_LABEL = {
+  starting: 'Starting',
+  pairing: 'Pairing',
+  ready: 'Ready',
+  connecting: 'Connecting',
+  connected: 'Connected',
+  reconnecting: 'Reconnecting',
+  logged_out: 'Logged out',
+};
+
 function prettyCode(code) {
   const d = String(code || '').replace(/\D/g, '');
   if (d.length === 8) return d.slice(0, 4) + '-' + d.slice(4);
   return String(code || '');
+}
+
+function setPhase(phase) {
+  const p = phase || 'starting';
+  const pill = $('phasePill');
+  pill.dataset.phase = p;
+  pill.textContent = PHASE_LABEL[p] || p;
+}
+
+function setDot(state) {
+  $('dot').dataset.state = state;
+}
+
+function setBusy(busy) {
+  $('progress').hidden = !busy;
 }
 
 async function refresh() {
@@ -19,28 +44,41 @@ async function refresh() {
       number.value = String(d.pairNumber).replace(/\D/g, '');
     }
 
-    const dot = $('dot');
-    const st = $('statusText');
+    const phase = d.phase || (d.connected ? 'connected' : d.socketReady ? 'ready' : 'starting');
+    setPhase(phase);
+
     if (d.connected) {
-      dot.className = 'dot ok';
-      st.textContent = d.message || ('Connected' + (d.user?.id ? ' · ' + d.user.id : ''));
+      setDot('ok');
+      setBusy(false);
+      $('statusTitle').textContent = 'Connected';
+      $('statusText').textContent =
+        d.message || (d.user && d.user.id ? 'Linked as ' + d.user.id : 'WhatsApp session is live');
     } else if (d.socketReady) {
-      dot.className = 'dot wait';
-      st.textContent = d.message || 'Ready — enter number and Get code';
-    } else if (d.lastError) {
-      dot.className = 'dot bad';
-      st.textContent = d.message || d.lastError;
+      setDot('wait');
+      setBusy(false);
+      $('statusTitle').textContent = 'Ready to pair';
+      $('statusText').textContent = d.message || 'Scan the QR or request a pairing code';
+    } else if (d.lastError && phase !== 'pairing') {
+      setDot('bad');
+      setBusy(true);
+      $('statusTitle').textContent = 'Reconnecting';
+      $('statusText').textContent = d.message || d.lastError;
     } else {
-      dot.className = 'dot wait';
-      st.textContent = d.message || 'Starting…';
+      setDot('wait');
+      setBusy(true);
+      $('statusTitle').textContent =
+        phase === 'pairing' ? 'Linking to WhatsApp' : PHASE_LABEL[phase] || 'Starting';
+      $('statusText').textContent =
+        d.message || 'Hang on — preparing a secure link. This can take a few seconds.';
     }
 
+    const qrCard = $('qrCard');
     const qr = $('qr');
     if (d.lastQrDataUrl && !d.connected) {
       qr.src = d.lastQrDataUrl;
-      qr.hidden = false;
+      qrCard.hidden = false;
     } else {
-      qr.hidden = true;
+      qrCard.hidden = true;
     }
 
     if (d.pairingCode && !d.connected) {
@@ -48,12 +86,15 @@ async function refresh() {
       $('codeText').textContent = prettyCode(d.pairingCode);
     }
 
-    // Enable Get code when not connected and socket is ready
     $('btnCode').disabled = !!(d.connected || !d.socketReady);
   } catch (e) {
-    $('statusText').textContent = 'API offline — is the bot process running?';
-    $('dot').className = 'dot bad';
+    setPhase('starting');
+    setDot('bad');
+    setBusy(false);
+    $('statusTitle').textContent = 'Server offline';
+    $('statusText').textContent = 'Is the bot process running on this host?';
     $('btnCode').disabled = true;
+    $('qrCard').hidden = true;
   }
 }
 
@@ -64,11 +105,13 @@ $('number').addEventListener('input', () => {
 $('btnCode').onclick = async () => {
   const number = $('number').value.replace(/\D/g, '');
   if (number.length < 10 || number.length > 15) {
-    alert('Use country code + number, digits only. Example: 923001234567');
+    alert('Use country code + number, digits only.\nExample: 923001234567');
     return;
   }
   $('btnCode').disabled = true;
-  $('statusText').textContent = 'Requesting real pairing code from WhatsApp…';
+  setBusy(true);
+  $('statusTitle').textContent = 'Requesting code';
+  $('statusText').textContent = 'Asking WhatsApp for a real pairing code…';
   try {
     const r = await fetch('/api/request-code', {
       method: 'POST',
@@ -76,11 +119,12 @@ $('btnCode').onclick = async () => {
       body: JSON.stringify({ number }),
     });
     const d = await r.json().catch(() => ({}));
-    if (!r.ok || !d.ok) throw new Error(d.error || ('Request failed (' + r.status + ')'));
+    if (!r.ok || !d.ok) throw new Error(d.error || 'Request failed (' + r.status + ')');
     $('codeBox').hidden = false;
     $('codeText').textContent = prettyCode(d.code);
-    $('statusText').textContent = d.hint || 'Enter the code in WhatsApp now';
-    $('dot').className = 'dot wait';
+    $('statusTitle').textContent = 'Code ready';
+    $('statusText').textContent = d.hint || 'Enter this code in WhatsApp within about a minute.';
+    setDot('wait');
   } catch (e) {
     alert(e.message || String(e));
   } finally {
@@ -99,24 +143,24 @@ $('btnCopy').onclick = async () => {
   }
 };
 
-if ($('btnClear')) {
-  $('btnClear').onclick = async () => {
-    if (!confirm('Clear session and re-pair?')) return;
-    $('statusText').textContent = 'Clearing session…';
-    try {
-      const r = await fetch('/api/clear-session', { method: 'POST' });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok || !d.ok) throw new Error(d.error || 'Failed');
-      $('codeBox').hidden = true;
-      $('codeText').textContent = '----';
-      alert(d.message || 'Cleared. Wait for Ready, then Get code.');
-    } catch (e) {
-      alert(e.message || String(e));
-    } finally {
-      setTimeout(refresh, 1500);
-    }
-  };
-}
+$('btnClear').onclick = async () => {
+  if (!confirm('Clear the saved session and re-pair this device?')) return;
+  setBusy(true);
+  $('statusTitle').textContent = 'Clearing session';
+  $('statusText').textContent = 'Removing local auth files…';
+  try {
+    const r = await fetch('/api/clear-session', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || 'Failed');
+    $('codeBox').hidden = true;
+    $('codeText').textContent = '••••-••••';
+    $('qrCard').hidden = true;
+  } catch (e) {
+    alert(e.message || String(e));
+  } finally {
+    setTimeout(refresh, 1200);
+  }
+};
 
 refresh();
 setInterval(refresh, 2000);
