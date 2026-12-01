@@ -58,18 +58,23 @@ async function refresh() {
       setBusy(false);
       $('statusTitle').textContent = 'Ready to pair';
       $('statusText').textContent = d.message || 'Scan the QR or request a pairing code';
-    } else if (d.lastError && phase !== 'pairing') {
-      setDot('bad');
+    } else if (phase === 'pairing' || phase === 'starting' || phase === 'logged_out' || !d.registered) {
+      // No session / still pairing — never show "Reconnecting"
+      setDot('wait');
       setBusy(true);
-      $('statusTitle').textContent = 'Reconnecting';
+      $('statusTitle').textContent = 'Waiting for WhatsApp';
+      $('statusText').textContent =
+        d.message || 'Connecting… the QR code will show here when WhatsApp is ready.';
+    } else if (d.lastError) {
+      setDot('wait');
+      setBusy(true);
+      $('statusTitle').textContent = 'Restoring session';
       $('statusText').textContent = d.message || d.lastError;
     } else {
       setDot('wait');
       setBusy(true);
-      $('statusTitle').textContent =
-        phase === 'pairing' ? 'Linking to WhatsApp' : PHASE_LABEL[phase] || 'Starting';
-      $('statusText').textContent =
-        d.message || 'Hang on — preparing a secure link. This can take a few seconds.';
+      $('statusTitle').textContent = PHASE_LABEL[phase] || 'Starting';
+      $('statusText').textContent = d.message || 'Starting…';
     }
 
     const qrCard = $('qrCard');

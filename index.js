@@ -22,6 +22,7 @@ process.on('uncaughtException', (e) => console.error('[uncaughtException]', (e &
 const channelForwardPlugin = require('./plugins/channel-forward');
 const antiNsfw = require('./lib/antiNsfw');
 
+const baileys = require('baileys');
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -29,7 +30,12 @@ const {
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   Browsers,
-} = require('baileys');
+} = baileys;
+// Prefer live WA Web revision (sw.js). Stale fetchLatestBaileysVersion() → 405 / no QR.
+const fetchLatestWaWebVersion =
+  typeof baileys.fetchLatestWaWebVersion === 'function'
+    ? baileys.fetchLatestWaWebVersion
+    : null;
 
 const sessionDir = path.resolve(process.env.SESSION_DIR || config.sessionDir || './session');
 console.log('[session] dir', sessionDir);
@@ -139,17 +145,49 @@ function cleanupSocket(sock) {
   try { sock.end(undefined); } catch (_) {}
 }
 
-/** Drop the current socket (it is dead or silent) and reconnect with backoff. */
+function disconnectStatusCode(lastDisconnect) {
+  const err = lastDisconnect && lastDisconnect.error;
+  if (!err) return undefined;
+  return (
+    (err.output && err.output.statusCode) ||
+    (err.error && err.error.output && err.error.output.statusCode) ||
+    err.status ||
+    undefined
+  );
+}
+
+function isRegisteredCreds() {
+  try {
+    if (sockRef && sockRef.authState && sockRef.authState.creds) {
+      return !!sockRef.authState.creds.registered;
+    }
+  } catch (_) {}
+  try {
+    const f = path.join(sessionDir, 'creds.json');
+    if (!fs.existsSync(f)) return false;
+    const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+    return !!j.registered;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** Drop the current socket and open a new one. Never tell an unpaired user "reconnecting". */
 function forceReconnect(sock, why) {
-  if (sock && sock !== sockRef) return; // an older socket, already replaced
-  console.warn('[bot] reconnecting:', why);
+  if (sock && sock !== sockRef) return;
+  console.warn('[bot] socket recycle:', why);
   state.connected = false;
-  state.message = 'Reconnecting (' + why + ')…';
+  const paired = isRegisteredCreds();
+  state.phase = paired ? 'reconnecting' : 'pairing';
+  state.lastError = paired ? String(why || '') : null;
+  state.message = paired
+    ? 'Connection dropped — restoring session…'
+    : 'Preparing WhatsApp link…';
   state.updatedAt = Date.now();
   health.noteClose(why);
   try { channelPoll.stopChannelPoll(); } catch (_) {}
   cleanupSocket(sock || sockRef);
-  reconnector.schedule(undefined, why);
+  reconnector.schedule(undefined, why, { pairing: !paired });
 }
 
 async function startBot() {
@@ -159,13 +197,20 @@ async function startBot() {
   const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
   let version;
   try {
+    const fetchVer = fetchLatestWaWebVersion || fetchLatestBaileysVersion;
     ({ version } = await Promise.race([
-      fetchLatestBaileysVersion(),
+      fetchVer(),
       new Promise((_, rej) => setTimeout(() => rej(new Error('version lookup timed out')), 15000)),
     ]));
+    console.log('[bot] WA version', Array.isArray(version) ? version.join('.') : version,
+      fetchLatestWaWebVersion ? '(wa-web)' : '(baileys-catalog)');
   } catch (e) {
-    // GitHub unreachable must not stop the bot: use the version bundled with Baileys
-    console.warn('[bot] version lookup failed, using bundled version:', (e && e.message) || e);
+    try {
+      ({ version } = await fetchLatestBaileysVersion());
+      console.warn('[bot] wa-web version failed, fallback baileys catalog:', (e && e.message) || e);
+    } catch (e2) {
+      console.warn('[bot] version lookup failed, using bundled default:', (e2 && e2.message) || e2);
+    }
   }
 
   // Custom browser labels produce DEAD pairing codes WhatsApp rejects.
@@ -344,28 +389,40 @@ async function startBot() {
       health.noteClose(lastDisconnect?.error?.message || 'closed');
       state.connected = false;
       state.user = null;
-      // Keep socketReady if we already showed a QR this generation — UI can still show it until refresh
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const reason = lastDisconnect?.error?.message || String(statusCode || 'unknown');
+      state.socketReady = false;
+
+      const statusCode = disconnectStatusCode(lastDisconnect);
+      const reason = (lastDisconnect?.error && lastDisconnect.error.message) || String(statusCode || 'unknown');
       const loggedOut =
         statusCode === DisconnectReason.loggedOut ||
         statusCode === 401;
-      // 515 = restartRequired (normal after first pair); 408/503 = transient
-      const restartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+      const restartRequired =
+        statusCode === DisconnectReason.restartRequired ||
+        statusCode === 515;
       const wasRegistered = !!(sock.authState && sock.authState.creds && sock.authState.creds.registered);
 
       if (!waitedForQr && !wasRegistered) closesWithoutQr += 1;
       else if (waitedForQr) closesWithoutQr = 0;
 
-      console.log('[bot] close', statusCode, reason, 'registered=', wasRegistered, 'sawQr=', waitedForQr, 'noQrCloses=', closesWithoutQr);
+      console.log(
+        '[bot] close',
+        statusCode,
+        reason,
+        'registered=',
+        wasRegistered,
+        'sawQr=',
+        waitedForQr,
+        'noQrCloses=',
+        closesWithoutQr
+      );
 
       if (statusCode === 440) {
         console.warn('[bot] session open elsewhere (440). Run only one bot instance.');
       }
 
-      // Corrupt / half-written session with no successful QR: wipe and start clean
-      if (!wasRegistered && closesWithoutQr >= 4) {
-        console.warn('[bot] no QR after repeated closes — clearing broken session files');
+      // Half-broken empty session: wipe so the next socket can emit a QR
+      if (!wasRegistered && (closesWithoutQr >= 3 || statusCode === 405)) {
+        console.warn('[bot] clearing session (no pair yet / 405) so a fresh QR can appear');
         clearSessionFiles();
         closesWithoutQr = 0;
         waitedForQr = false;
@@ -375,33 +432,33 @@ async function startBot() {
 
       if (loggedOut) {
         clearSessionFiles();
-        state.phase = 'logged_out';
-        state.socketReady = false;
+        state.phase = 'pairing';
         state.pairingCode = null;
         state.lastQrDataUrl = null;
-        state.lastError = reason;
-        state.message = 'Logged out. Session cleared — reconnecting so you can pair again…';
+        state.lastError = null;
+        state.message = 'Session ended. Waiting for a new QR or pairing code…';
         health.noteLoggedOut();
       } else if (!wasRegistered) {
+        // Unpaired: this is normal churn while waiting for QR — never say "reconnecting"
         state.phase = 'pairing';
-        state.socketReady = false; // wait for next QR before enabling Get code
-        state.lastError = null; // expected while pairing — don't alarm the UI
+        state.lastError = null;
         state.message = restartRequired
-          ? 'Restarting link… a fresh QR will appear shortly'
-          : 'Connecting to WhatsApp… QR / pairing code will appear when ready';
+          ? 'Almost there — finishing link…'
+          : waitedForQr
+            ? 'Refreshing link — a new QR will appear shortly'
+            : 'Connecting to WhatsApp… QR will appear when ready';
       } else {
-        state.phase = 'reconnecting';
-        state.socketReady = false;
+        state.phase = restartRequired ? 'connecting' : 'reconnecting';
         state.lastError = reason;
         state.message = restartRequired
-          ? 'WhatsApp asked to restart the link — reconnecting…'
-          : 'Disconnected (' + (statusCode || '?') + ') — reconnecting…';
+          ? 'WhatsApp asked to restart the link — restoring session…'
+          : 'Session paused — restoring…';
       }
       state.updatedAt = Date.now();
 
       cleanupSocket(sock);
-      // Always schedule a reconnect except when we intentionally stop (never: loggedOut still needs new pair)
-      reconnector.schedule(statusCode, reason);
+      // Always open a new socket (Baileys pattern). Short delay when still unpaired.
+      reconnector.schedule(statusCode, reason, { pairing: !wasRegistered || loggedOut });
     }
   });
 
