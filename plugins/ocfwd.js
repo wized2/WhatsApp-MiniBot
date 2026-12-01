@@ -4,6 +4,7 @@ const {
   isChannelJid,
   parseChannelLink,
   resolveChannelFromLink,
+  normalizeChannelJid,
 } = require('../lib/channelForward');
 const { isOwner } = require('../lib/owner');
 
@@ -79,7 +80,7 @@ module.exports = [
             await reply('Source must be a channel jid or whatsapp.com/channel/… link.');
             return;
           }
-          const from = resolved.jid;
+          const from = normalizeChannelJid(resolved.jid);
           const rules = loadRules().filter((r) => !(r.from === from && r.to === to));
           rules.push({
             from,
@@ -108,7 +109,7 @@ module.exports = [
         }
         try {
           const resolved = await resolveFromArg(sock, fromTok);
-          const from = resolved?.jid || fromTok;
+          const from = normalizeChannelJid(resolved?.jid || fromTok);
           const before = loadRules();
           const rules = before.filter(
             (r) =>
