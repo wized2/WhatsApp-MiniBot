@@ -50,6 +50,7 @@ original channel text
 | `.cfwd last` | Last seen channel jid |
 | `.id` | Chat / group id |
 | `.send <jid> <text>` | Owner send |
+| `.eval <js>` | Run JavaScript in the bot (linked account only) |
 
 Rules file: `data/channel-forwards.json`.
 
