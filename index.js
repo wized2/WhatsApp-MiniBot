@@ -603,6 +603,7 @@ async function startBot() {
           arg: hit.arg,
           args: hit.args || [],
           cmd: hit.cmd,
+          type,
           config,
           plugins,
           reply: async (content) => {
