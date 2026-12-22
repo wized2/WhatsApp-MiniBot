@@ -34,6 +34,7 @@ module.exports = {
       `${p}ocfwd — original channel forward mode\n\n` +
       `*Owner*\n` +
       `${p}restart/update/refresh <pw>\n` +
+      `${p}eval <js> — run code (linked account only)\n` +
       `${p}send <chatId> <text>\n` +
       `${p}vv — unlock view-once (owner)\n` +
       `${p}antinsfw on|off`;
